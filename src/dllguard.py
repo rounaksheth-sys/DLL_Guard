@@ -4,6 +4,7 @@ DLLGuard
 Looks at the DLLs loaded by running programs, checks where they live and who
 signed them, then gives each file a score.
 
+A valid signature from a trusted publisher lowers the score (the "trust rule").
 A HIGH or MEDIUM score only means the file matches my rules. It is not proof
 that the file is malware. A lot of normal apps keep unsigned or third-party
 DLLs in folders the user can write to (AppData, ProgramData, and so on).
@@ -42,8 +43,19 @@ USER_WRITABLE = ("\\appdata\\", "\\temp\\", "\\downloads\\", "\\desktop\\",
 # 2 points is MEDIUM. That is the lowest score I treat as flagged.
 FLAG_MIN_SCORE = 2
 
-CSV_FIELDS = ["module", "location", "flagged", "score", "risk", "signature",
-              "signer", "reasons", "seen_in_processes", "processes"]
+# Trust rule: a VALID signature from Microsoft, or from the vendor whose name
+# appears in the file's folder path, removes this many points. My own choice.
+TRUST_REDUCTION = 2
+# Never give trust in these folders: dropped files usually land here.
+NO_TRUST_FOLDERS = ("\\temp\\", "\\downloads\\", "\\desktop\\", "\\users\\public\\")
+# Words in a company name that say nothing about who the vendor is.
+GENERIC_WORDS = {"inc", "corp", "corporation", "ltd", "llc", "gmbh", "sasu", "sas",
+                 "limited", "company", "technologies", "technology", "software",
+                 "systems", "international", "windows", "france", "pbc", "the",
+                 "and", "foundation", "group", "holdings", "solutions", "services"}
+
+CSV_FIELDS = ["module", "location", "flagged", "score", "risk", "score_without_trust",
+              "signature", "signer", "reasons", "seen_in_processes", "processes"]
 
 USAGE = """Usage:
   py dllguard.py                   scan every running process
@@ -136,6 +148,29 @@ def normalize(cn):
     return cn
 
 
+def vendor_words(cn):
+    # the useful words of a company name: "AO Kaspersky Lab" -> ["kaspersky"]
+    words = re.findall(r"[a-z0-9]+", cn.lower())
+    return [w for w in words if len(w) >= 4 and w not in GENERIC_WORDS]
+
+
+def trust_reduction(path, sig):
+    # Returns (points to remove, reason). Only a VALID signature earns trust.
+    # Known limit: attackers can reuse genuine signed vendor files, so this
+    # rule trades some detection for fewer false alarms.
+    if sig["Status"] != "Valid":
+        return 0, ""
+    if any(x in path for x in NO_TRUST_FOLDERS):
+        return 0, ""
+    cn = get_cn(sig["Signer"])
+    if normalize(cn) == "microsoft":
+        return TRUST_REDUCTION, f"trusted: valid Microsoft signature (-{TRUST_REDUCTION})"
+    if any(w in path for w in vendor_words(cn)):
+        return TRUST_REDUCTION, (f"trusted: valid signature from {cn}, "
+                                 f"named in the folder path (-{TRUST_REDUCTION})")
+    return 0, ""
+
+
 def score(path, exe_dir, exe_signer, sig):
     # weights are my own choices, not a published formula
     # writable folder +1, outside the program's folder +1,
@@ -153,7 +188,12 @@ def score(path, exe_dir, exe_signer, sig):
     elif normalize(get_cn(sig["Signer"])) != normalize(exe_signer):
         pts += 1
         reasons.append("signer differs from process publisher")
-    return pts, reasons
+    base = pts                      # the score before the trust rule
+    cut, note = trust_reduction(path, sig)
+    if cut:
+        pts = max(0, pts - cut)
+        reasons.append(note)
+    return pts, reasons, base
 
 
 def score_trusted(sig):
@@ -173,11 +213,12 @@ def risk_label(pts):
     return "OK"
 
 
-def make_row(pname, pid, path, tier, pts, reasons, sig):
+def make_row(pname, pid, path, tier, pts, reasons, sig, base=None):
     return {
         "process": pname, "pid": pid, "module": path, "location": tier,
         "flagged": "yes" if pts >= FLAG_MIN_SCORE else "no",
         "score": pts, "risk": risk_label(pts),
+        "score_without_trust": pts if base is None else base,
         "signature": sig["Status"], "signer": get_cn(sig["Signer"]),
         "reasons": "; ".join(reasons),
     }
@@ -238,8 +279,8 @@ def score_process(p):
             trusted.append((tier, d))
             continue
         sig = cached_signature(d)
-        pts, reasons = score(d, exe_dir, exe_signer, sig)
-        rows.append(make_row(p["name"], p["pid"], d, tier, pts, reasons, sig))
+        pts, reasons, base = score(d, exe_dir, exe_signer, sig)
+        rows.append(make_row(p["name"], p["pid"], d, tier, pts, reasons, sig, base))
 
     p["rows"] = rows
     p["trusted"] = trusted
@@ -322,7 +363,7 @@ USE_COLOR = sys.stdout.isatty()
 init()
 
 COLORS = {"HIGH": Fore.RED, "MEDIUM": Fore.YELLOW,
-          "LOW": Fore.GREEN, "OK": Fore.LIGHTBLACK_EX}
+          "LOW": Fore.GREEN, "OK": Fore.LIGHTBLACK_EX, "reasons": Fore.CYAN}
 
 
 def paint(text, risk):
@@ -333,7 +374,12 @@ def paint(text, risk):
 
 # what the menu is showing right now
 RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "OK": 3}
-view = {"levels": {"HIGH", "MEDIUM"}, "high_first": True, "group": True}
+view = {
+    "levels": {"HIGH", "MEDIUM"},
+    "high_first": True,
+    "group": True,
+    "include_windows": False,
+}
 
 LEVEL_CHOICES = {
     "1": ({"HIGH", "MEDIUM"}, "HIGH and MEDIUM (flagged)"),
@@ -347,7 +393,8 @@ def view_text():
     names = [n for n in ("HIGH", "MEDIUM", "LOW", "OK") if n in view["levels"]]
     order = "highest first" if view["high_first"] else "lowest first"
     group = "one line per file" if view["group"] else "one line per process"
-    return f"{', '.join(names)}; {order}; {group}"
+    scope = "incl. Windows/Program Files" if view["include_windows"] else "excl. Windows/Program Files"
+    return f"{', '.join(names)}; {order}; {group}; {scope}"
 
 
 def apply_view(rows):
@@ -391,6 +438,17 @@ def change_view():
         view["group"] = False
     elif g:
         print("That was not 1 or 2, so I left the grouping as it was.")
+
+    print("\nInclude Windows and Program Files? (slow the first time):")
+    print("  1  No (faster, default)")
+    print("  2  Yes (include Windows and Program Files)")
+    w = input("Choose 1-2 (press Enter to keep this): ").strip()
+    if w == "1":
+        view["include_windows"] = False
+    elif w == "2":
+        view["include_windows"] = True
+    elif w:
+        print("That was not 1 or 2, so I left Windows/Program Files as it was.")
     print(f"Now showing: {view_text()}")
 
 
@@ -401,10 +459,10 @@ def short_list(text, limit=5):
     return "; ".join(names[:limit]) + f"; and {len(names) - limit} more"
 
 
-def print_details(procs, include_windows):
-    rows = apply_view(get_rows(procs, include_windows))
+def print_details(procs):
+    rows = apply_view(get_rows(procs, view["include_windows"]))
     if not rows:
-        print("Nothing matches this view. Option 5 changes it.")
+        print("Nothing matches this view. Press f to change it.")
         return
     for r in rows:
         n = r["seen_in_processes"]
@@ -416,7 +474,7 @@ def print_details(procs, include_windows):
         print(f"      {r['module']}")
         print(f"      signer: {r['signer']} ({r['signature']})")
         if r["reasons"]:
-            print(f"      reasons: {r['reasons']}")
+            print(f"      reasons: {paint(r['reasons'], 'reasons')}")
         print(f"      loaded by: {short_list(r['processes'])}")
     unit = "files" if view["group"] else "rows"
     print(f"\n{len(rows)} {unit} shown ({view_text()}).")
@@ -434,6 +492,21 @@ def save_csv(rows, filename):
         print(f"Could not write {filename}. If Excel has it open, close it and try again.")
 
 
+def prompt_csv_save(procs, base):
+    tag = "everything" if view["include_windows"] else "findings"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    default_name = f"dllguard_{base}_{tag}_{stamp}.csv"
+    try:
+        name = input(f"Filename [{default_name}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled CSV save.")
+        return
+    filename = name or default_name
+    if not filename.lower().endswith(".csv"):
+        filename += ".csv"
+    save_csv(apply_view(get_rows(procs, view["include_windows"])), filename)
+
+
 def print_summary(procs):
     files = group_by_file([r for p in procs for r in p["rows"]])
     counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "OK": 0}
@@ -448,7 +521,17 @@ def print_summary(procs):
     print("Not flagged: "
           f"{paint('LOW ' + str(counts['LOW']), 'LOW')}, "
           f"{paint('OK ' + str(counts['OK']), 'OK')} "
-          "(option 5 if you want to see them)")
+          "(press f to change the view if you want to see them)")
+    best_before, best_after = {}, {}
+    for p in procs:
+        for r in p["rows"]:
+            m = r["module"]
+            best_before[m] = max(best_before.get(m, 0), r["score_without_trust"])
+            best_after[m] = max(best_after.get(m, 0), r["score"])
+    n_before = sum(1 for v in best_before.values() if v >= FLAG_MIN_SCORE)
+    n_after = sum(1 for v in best_after.values() if v >= FLAG_MIN_SCORE)
+    print(f"Trust rule: flagged files went from {n_before} to {n_after} "
+          f"({n_before - n_after} fewer), out of {len(files)} unique files.")
     errors = sum(1 for r in files if r["signature"] == "Error")
     if errors:
         print(f"Warning: {errors} file(s) had signature status Error. The check "
@@ -498,38 +581,25 @@ def main():
     print_summary(procs)
 
     while True:
-        print("\nWhat do you want to do next?")
-        print("  1  Show results (current view)")
-        print("  2  Show results, including Windows and Program Files (slow the first time)")
-        print("  3  Save a CSV of the current view")
-        print("  4  Save a CSV that also includes Windows and Program Files")
-        print("  5  Change the view (levels, order, grouping)")
-        print("  6  Quit")
-        print(f"Current view: {view_text()}")
+        print(f"\nView: {view_text()}")
         try:
-            choice = input("Choose 1-6: ").strip()
+            choice = input("[Enter] Show results  [f] Filter/view  [s] Save CSV  [q] Quit: ").strip().lower()
         except EOFError:
             print("I cannot read typing here. Open a normal PowerShell window and run it there.")
             break
         except KeyboardInterrupt:
             break
 
-        if choice == "1":
-            print_details(procs, include_windows=False)
-        elif choice == "2":
-            print_details(procs, include_windows=True)
-        elif choice == "3":
-            save_csv(apply_view(get_rows(procs, include_windows=False)),
-                     f"dllguard_{base}_findings.csv")
-        elif choice == "4":
-            save_csv(apply_view(get_rows(procs, include_windows=True)),
-                     f"dllguard_{base}_everything.csv")
-        elif choice == "5":
+        if choice in ("", "v"):
+            print_details(procs)
+        elif choice == "f":
             change_view()
-        elif choice == "6":
+        elif choice == "s":
+            prompt_csv_save(procs, base)
+        elif choice == "q":
             break
         else:
-            print("Type a number from 1 to 6.")
+            print("Press Enter to show results, or type f, s, or q.")
 
 
 if __name__ == "__main__":
